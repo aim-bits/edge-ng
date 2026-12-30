@@ -40,7 +40,14 @@ SUPABASE_SERVICE_ROLE_KEY=
 DATABASE_URL=
 
 # AI and market data
+OLLAMA_ENABLED=
+OLLAMA_BASE_URL=
+OLLAMA_MODEL=
+OLLAMA_VISION_MODEL=
+OLLAMA_API_KEY=
+OLLAMA_TIMEOUT_MS=
 GROQ_API_KEY=
+GROQ_TIMEOUT_MS=
 GEMINI_API_KEY=
 OPENROUTER_API_KEY=
 TWELVE_DATA_API_KEY=
@@ -73,6 +80,16 @@ ALERTS_EMAIL_FROM=
 ALERTS_MAX_MONITORS=
 APP_URL=
 ```
+
+### Local AI and cloud fallback
+
+In development, the web server first calls Ollama at `http://127.0.0.1:11434`. Install Ollama and run `ollama pull qwen3-vl:8b` to download the default text and vision model. Keep Ollama running alongside `npm run dev:web`.
+
+In production, Ollama is used only when `OLLAMA_BASE_URL` is set to an endpoint reachable by the Vercel server. The URL is the base address of an Ollama compatible service, without `/v1/chat/completions`. If the service requires a bearer token, set `OLLAMA_API_KEY` on the server. A laptop endpoint must be available to Vercel for the first attempt to succeed.
+
+If Ollama fails or times out, the app tries configured Groq and OpenRouter providers in that order. Groq is used for images only if `GROQ_VISION_MODEL` is set to a supported model. OpenRouter defaults to `openrouter/free`; the existing optional Gemini integration is the final fallback. Set the corresponding API keys in `web/.env.local` to enable cloud fallback. Requests sent to a cloud provider leave the local machine.
+
+Use `OLLAMA_BASE_URL` to change the Ollama address, `OLLAMA_MODEL` for the text model, and `OLLAMA_VISION_MODEL` for the image model. Set `OLLAMA_ENABLED=false` to skip Ollama. Production gives Ollama up to 6 seconds and Groq up to 4 seconds per attempt by default, before trying the next provider. Override these caps with `OLLAMA_TIMEOUT_MS` and `GROQ_TIMEOUT_MS`. A request's own deadline can shorten them. Cloud fallback requires internet access from the web server.
 
 Keep `BILLING_PREVIEW` blank on the live site. Set it to `1` in a test deployment to show the sample Plans and Billing screens. Local development shows the preview automatically.
 

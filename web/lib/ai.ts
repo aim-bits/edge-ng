@@ -1,6 +1,6 @@
 /**
- * AI provider adapters: Groq (text), Google Gemini (images, and text fallback), OpenRouter (last fallback).
- * All three expose OpenAI-compatible chat-completions APIs.
+ * AI provider adapters: configured Ollama, then Groq, OpenRouter,
+ * and optionally Google Gemini. All use OpenAI-compatible chat completions.
  * Keys stay server-side; the client never sees them.
  *
  * Every call (PRD REQ-LLM-1, REQ-LLM-10, REQ-LLM-12):
@@ -64,6 +64,9 @@ interface ProviderConfig {
   name: string;
   url: string;
   key: string | undefined;
+  local?: boolean;
+  /** Maximum time this provider may use before falling through. */
+  timeoutMs?: number;
   textModel: string;
   visionModel: string;
   /** Provider-specific request fields. */
@@ -93,19 +96,41 @@ class ProviderError extends Error {
   }
 }
 
+function configuredTimeout(value: string | undefined, fallback: number): number {
+  const ms = Number(value);
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : fallback;
+}
+
 const PROVIDERS: ProviderConfig[] = [
+  {
+    name: "ollama",
+    url: `${(process.env.OLLAMA_BASE_URL || "http://127.0.0.1:11434").replace(/\/+$/, "")}/v1/chat/completions`,
+    local: true,
+    key: process.env.OLLAMA_API_KEY,
+    timeoutMs: process.env.NODE_ENV === "development"
+      ? undefined
+      : configuredTimeout(process.env.OLLAMA_TIMEOUT_MS, 6_000),
+    textModel: process.env.OLLAMA_MODEL || "qwen3-vl:8b",
+    visionModel: process.env.OLLAMA_VISION_MODEL || process.env.OLLAMA_MODEL || "qwen3-vl:8b",
+  },
   {
     name: "groq",
     url: "https://api.groq.com/openai/v1/chat/completions",
     key: process.env.GROQ_API_KEY,
+    timeoutMs: configuredTimeout(process.env.GROQ_TIMEOUT_MS, 4_000),
     textModel: process.env.GROQ_MODEL || "qwen/qwen3.8-27b",
-    // Groq serves no vision model on this key — vision calls go to OpenRouter
+    // Set a supported vision model to include Groq in image requests.
     visionModel: process.env.GROQ_VISION_MODEL || "",
   },
   {
-    // Google Gemini through its OpenAI-compatible endpoint, on the Gemini API
-    // free tier (key from aistudio.google.com/apikey). Groq has no vision model,
-    // so image calls come here first; text calls use it as a free fallback.
+    name: "openrouter",
+    url: "https://openrouter.ai/api/v1/chat/completions",
+    key: process.env.OPENROUTER_API_KEY,
+    textModel: process.env.OPENROUTER_MODEL || "openrouter/free",
+    visionModel: process.env.OPENROUTER_VISION_MODEL || "openrouter/free",
+  },
+  {
+    // Keep the existing Gemini integration as an optional final fallback.
     name: "google",
     url: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
     key: process.env.GEMINI_API_KEY,
@@ -119,16 +144,6 @@ const PROVIDERS: ProviderConfig[] = [
     // 3.8 Flash ran out of capacity and quota on 7 Dec 2026 (26 of 27 calls
     // failed with 503 or 429) while 3.5 Flash-Lite kept answering.
     fallbackModel: process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite",
-  },
-  {
-    name: "openrouter",
-    url: "https://openrouter.ai/api/v1/chat/completions",
-    key: process.env.OPENROUTER_API_KEY,
-    textModel: process.env.OPENROUTER_MODEL || "meta-llama/llama-3.3-70b-instruct",
-    // Stays on 2.5 Flash on purpose: Google's "no longer available to new users"
-    // block is on new Google API keys, not on OpenRouter, and 2.5 Flash answers
-    // faster than 3.8 (it's only the fallback). Not set up on the live site yet.
-    visionModel: process.env.OPENROUTER_VISION_MODEL || "google/gemini-2.5-flash",
   },
 ];
 
@@ -182,12 +197,18 @@ function hasVision(messages: ChatMessage[]): boolean {
 
 export async function chat(messages: ChatMessage[], opts: AIOptions = {}): Promise<AIResult> {
   const vision = hasVision(messages);
-  const candidates = PROVIDERS.filter((p) => p.key && (!vision || p.visionModel));
+  const candidates = PROVIDERS.filter((p) => {
+    const enabled = p.local
+      ? process.env.OLLAMA_ENABLED !== "false" &&
+        (process.env.NODE_ENV === "development" || Boolean(process.env.OLLAMA_BASE_URL))
+      : Boolean(p.key);
+    return enabled && (!vision || p.visionModel);
+  });
   if (candidates.length === 0) {
     throw new Error(
       vision
-        ? "No vision-capable AI provider configured. Set GEMINI_API_KEY (or OPENROUTER_API_KEY)."
-        : "No AI provider configured. Set GROQ_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY."
+        ? "No vision-capable AI provider configured. Use local Ollama or set OPENROUTER_API_KEY or GEMINI_API_KEY."
+        : "No AI provider configured. Use local Ollama or set GROQ_API_KEY, OPENROUTER_API_KEY or GEMINI_API_KEY."
     );
   }
 
@@ -201,7 +222,7 @@ export async function chat(messages: ChatMessage[], opts: AIOptions = {}): Promi
   providers: for (const p of candidates) {
     const models = modelsToTry(opts.models?.[p.name] || (vision ? p.visionModel : p.textModel), p.fallbackModel);
     for (const model of models) {
-      const limitMs = attemptTimeout(timeoutMs, opts.deadline);
+      const limitMs = attemptTimeout(Math.min(timeoutMs, p.timeoutMs ?? timeoutMs), opts.deadline);
       if (limitMs === 0) {
         errors.push(`${p.name}(${model}): not tried, out of time`);
         break providers;
@@ -212,7 +233,7 @@ export async function chat(messages: ChatMessage[], opts: AIOptions = {}): Promi
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${p.key}`,
+            ...(p.key ? { Authorization: `Bearer ${p.key}` } : {}),
           },
           body: JSON.stringify({
             model,
@@ -231,6 +252,7 @@ export async function chat(messages: ChatMessage[], opts: AIOptions = {}): Promi
         }
         const data = await res.json();
         const text: string = data.choices?.[0]?.message?.content ?? "";
+        if (!text.trim()) throw new Error(`${p.name} returned an empty response`);
         const usage = data.usage ?? {};
         const runId = await recordRun({
           ...run,
@@ -244,7 +266,7 @@ export async function chat(messages: ChatMessage[], opts: AIOptions = {}): Promi
       } catch (err) {
         const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
         const msg = timedOut ? `timed out after ${limitMs} ms` : err instanceof Error ? err.message : String(err);
-        await recordRun({
+        const failureLog = recordRun({
           ...run,
           provider: p.name,
           model,
@@ -252,6 +274,8 @@ export async function chat(messages: ChatMessage[], opts: AIOptions = {}): Promi
           errorCode: msg,
           latencyMs: Date.now() - started,
         });
+        // Keep switching providers promptly even if the log database is slow.
+        if (p.name !== "groq" && !timedOut) await failureLog;
         // record this failure; a busy model tries the provider's fallback model,
         // anything else (timeout, bad request, server error) the next provider
         errors.push(`${p.name}(${model}): ${msg}`);
