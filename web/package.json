@@ -20,10 +20,10 @@
   "dependencies": {
     "@edge/shared": "*",
     "@supabase/ssr": "^0.12.7",
-    "@supabase/supabase-js": "^2.120.1",
+    "@supabase/supabase-js": "^2.121.0",
     "lightweight-charts": "5.4.0",
     "next": "16.5.3",
-    "postgres": "^4.3.0",
+    "postgres": "^4.4.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "sonner": "^2.0.8",
